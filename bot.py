@@ -28,6 +28,10 @@ SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapi
 creds = Credentials.from_service_account_file("credentials.json", scopes=SCOPES)
 client = gspread.authorize(creds)
 sheet = client.open(SHEET_NAME).sheet1
+# === Кэш пользователей ===
+USERS_CACHE = {}
+USERS_LAST_UPDATE = 0
+CACHE_TTL = 120  # сек — обновляем кэш максимум раз в 2 минуты
 
 # === Инициализация бота ===
 storage = MemoryStorage()
@@ -70,23 +74,47 @@ STATION_CODES = {
 
 # === Вспомогательные функции ===
 def find_user(user_id):
+    """
+    Оптимизированный поиск пользователя.
+    Сначала ищет в кэше, если нет или кэш устарел — подгружает из Google Sheets.
+    """
+    global USERS_CACHE, USERS_LAST_UPDATE
+
+    # Проверяем, не устарел ли кэш
+    if user_id in USERS_CACHE and (time.time() - USERS_LAST_UPDATE < CACHE_TTL):
+        return USERS_CACHE[user_id]
+
+    # Если кэш старый или пользователя нет — обновляем данные из Sheets
     records = sheet.get_all_records()
-    for row in records:
-        if str(row["user_id"]) == str(user_id):
-            return row
-    return None
+    USERS_CACHE = {str(row["user_id"]): row for row in records}
+    USERS_LAST_UPDATE = time.time()
+
+    return USERS_CACHE.get(str(user_id))
+
 
 def update_user(user_id, data: dict):
+    """
+    Обновление данных пользователя: в Google Sheets и в кэше.
+    """
+    global USERS_CACHE
+    user_id_str = str(user_id)
+
+    # Загружаем таблицу (для синхронизации)
     records = sheet.get_all_records()
     for i, row in enumerate(records, start=2):
-        if str(row["user_id"]) == str(user_id):
+        if str(row["user_id"]) == user_id_str:
+            # Обновляем существующую строку
             for key, value in data.items():
                 if key in row:
                     col_index = list(row.keys()).index(key) + 1
                     sheet.update_cell(i, col_index, str(value))
+                    USERS_CACHE.setdefault(user_id_str, row)[key] = value
+            # Обновляем timestamp
             sheet.update_cell(i, len(row.keys()), datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            USERS_CACHE[user_id_str]["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             return True
 
+    # Если пользователя нет — создаём новую строку
     new_row = {
         "user_id": user_id,
         "full_name": data.get("full_name", ""),
@@ -99,7 +127,9 @@ def update_user(user_id, data: dict):
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     sheet.append_row(list(new_row.values()))
+    USERS_CACHE[user_id_str] = new_row
     return True
+
 
 def parse_json_field(value):
     try:
